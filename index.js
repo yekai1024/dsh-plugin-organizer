@@ -5,6 +5,7 @@ import { apply as applyStyles } from './styles.server.js'
 
 export const inject = ['connection', 'webServer', 'profileContext']
 const route = '/plugin-organizer/api/layout'
+const reposRoute = '/plugin-organizer/api/repos'
 const invalid = (code, status = 400) => Object.assign(new Error(code), { status })
 
 // Persistent data: group names and package membership only. No installer or loader writes.
@@ -72,6 +73,30 @@ export function createLibrary(directory, legacyDirectory) {
   return op => { const result = tail.then(() => run(op)); tail = result.catch(() => {}); return result }
 }
 
+// Resolve a manifest's repository/homepage to a GitHub repo URL, or null. Accepts the npm
+// shapes: "git+https://github.com/o/r.git", {url:"ssh://git@github.com/o/r.git",directory:"p"},
+// the "github:o/r" and "o/r" shorthands, and falls back to a GitHub homepage. The directory
+// field links into the monorepo subfolder, mirroring npm's own homepage derivation.
+export function githubUrlOf(manifest) {
+  if (!manifest || typeof manifest !== 'object') return null
+  const candidates = [
+    typeof manifest.repository === 'string' ? manifest.repository : null,
+    manifest.repository && typeof manifest.repository.url === 'string' ? manifest.repository.url : null,
+    typeof manifest.homepage === 'string' ? manifest.homepage : null,
+  ]
+  for (const raw of candidates) {
+    if (!raw) continue
+    const value = raw.trim().replace(/^git\+/, '')
+    const match = value.match(/^(?:https?:\/\/|ssh:\/\/git@|git@)github\.com[\/:]([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?(?:[#?].*)?$/i)
+      || value.match(/^github:([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:[#?].*)?$/i)
+      || (!value.includes('://') && !value.includes('@') && !value.includes(':') && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(value) ? ['', value.split('/')[0], value.split('/')[1].replace(/\.git$/, '')] : null)
+    if (!match) continue
+    const directory = manifest.repository && typeof manifest.repository === 'object' && typeof manifest.repository.directory === 'string' ? manifest.repository.directory.replace(/^\/+|\/+$/g, '') : ''
+    return 'https://github.com/' + match[1] + '/' + match[2] + (directory ? '/tree/HEAD/' + directory : '')
+  }
+  return null
+}
+
 export function apply(ctx) {
   const library = createLibrary(
     path.join(ctx.profileContext.dir, '.plugin-organizer'),
@@ -93,5 +118,25 @@ export function apply(ctx) {
       send(200, await library(op))
     } catch (err) { send(err.status || 500, { error: err.status ? err.message : 'storage' }) }
   } }), 'plugin-organizer: profile library')
+  // Read-only GitHub repo lookup for the client's card badges: given ?pkgs=a,b,c read each
+  // installed package's manifest from the profile's node_modules and map name -> repo URL.
+  ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: reposRoute, async handler(req, res) {
+    const send = (status, body) => { res.writeHead(status, { 'Content-Type':'application/json', 'Cache-Control':'no-store' }); res.end(JSON.stringify(body)) }
+    const rejected = ctx.connection.requestRejection(req)
+    if (rejected !== undefined) return send(rejected, { error:'denied' })
+    if (req.method !== 'GET') return send(405, { error:'method' })
+    const query = new URL(req.url, 'https://localhost').searchParams
+    const names = [...new Set((query.get('pkgs') || '').split(',').map(s => s.trim()).filter(s => s.length <= 214 && /^(?:@[a-z0-9._~-]+\/)?[a-z0-9._~-]+$/i.test(s)))].slice(0, 200)
+    const root = path.join(ctx.profileContext.dir, 'node_modules')
+    const repos = {}
+    await Promise.all(names.map(async name => {
+      try {
+        const manifest = JSON.parse(await fs.readFile(path.join(root, name, 'package.json'), 'utf8'))
+        const repo = githubUrlOf(manifest)
+        if (repo) repos[name] = repo
+      } catch {}
+    }))
+    send(200, repos)
+  } }), 'plugin-organizer: repo links')
   applyStyles(ctx)
 }

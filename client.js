@@ -5,6 +5,9 @@ window.__ModuleLoader__.load({
     const dragType = 'application/x-dsh-plugin-organizer-package'
     const api = () => new URL('plugin-organizer/api/layout', document.baseURI)
     const cssUrl = () => new URL('plugin-organizer/styles.css', document.baseURI)
+    const reposApi = names => new URL('plugin-organizer/api/repos?pkgs=' + encodeURIComponent(names.join(',')), document.baseURI)
+    // GitHub mark (octocat silhouette, 16x16) for the per-card repository link.
+    const GITHUB_PATH = 'M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z'
     async function layout(op) {
       const res = await fetch(api(), op ? { method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify(op) } : {cache:'no-store'})
       const result = await res.json()
@@ -51,6 +54,7 @@ window.__ModuleLoader__.load({
         const pendingState = useState(null); const pendingPkg = pendingState[0]; const setPendingPkg = pendingState[1]
         const configState = useState(() => new Set()); const configured = configState[0]; const setConfigured = configState[1]
         const sectionState = useState(() => new Set()); const sectionIds = sectionState[0]; const setSectionIds = sectionState[1]
+        const repoState = useState({}); const repos = repoState[0]; const setRepos = repoState[1]
         // Resolve a package to the real section id registered in Settings, or undefined.
         const sectionOf = name => {
           for (const candidate of sectionCandidates(name)) if (sectionIds.has(candidate)) return candidate
@@ -71,6 +75,14 @@ window.__ModuleLoader__.load({
             const cards = response.value.filter(p => p.installed).map(p => ({ ...p, title: (p.meta?.title && ctx.locale.resolveText(p.meta.title)) || p.name }))
             setPackages(cards.sort((a, b) => a.title.localeCompare(b.title)))
             setLib(data)
+            // Best-effort GitHub lookup; card badges hide themselves when a package has no repo.
+            const names = cards.map(p => p.name)
+            if (names.length) {
+              try {
+                const repoRes = await fetch(reposApi(names), { cache: 'no-store' })
+                if (repoRes.ok && seq === sequence.current && alive.current) setRepos(await repoRes.json())
+              } catch {}
+            }
             if (!keepSaveError) setErr('')
           } catch {
             if (seq === sequence.current && alive.current) setErr(current => keepSaveError && current ? current : 'load')
@@ -210,6 +222,11 @@ window.__ModuleLoader__.load({
               h('span', { className:'pt-copy' },
                 h('strong', null, p.title),
                 h('small', null, p.name)),
+              repos[p.name] ? h('a', { className:'pt-repo', href: repos[p.name], target:'_blank', rel:'noopener noreferrer', draggable: false,
+                'aria-label': 'GitHub · ' + p.title, title: 'GitHub',
+                onClick(e) { e.stopPropagation() } },
+                h('svg', { viewBox:'0 0 16 16', width:'14', height:'14', fill:'currentColor', 'aria-hidden':true },
+                  h('path', { d: GITHUB_PATH }))) : null,
               hasConfig ? h('button', { type:'button', className:'pt-config',
                 'aria-label': tr('配置', 'Configure') + ' · ' + p.title,
                 title: tr('配置', 'Configure'),

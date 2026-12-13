@@ -46,6 +46,12 @@
 .pt-config svg{width:14px;height:14px}
 .pt-config:hover{color:var(--dsw-alias-brand-primary,#8181d9);background:var(--dsw-alias-interactive-bg-hover,#83839720);border-color:var(--dsw-alias-border-l2,#81818a38)}
 .pt-config:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#8181d9);outline-offset:2px}
+.pt-repo{flex:none;width:24px;height:24px;border:1px solid transparent;border-radius:7px;background:transparent;color:var(--dsw-alias-label-secondary,#888891);display:grid;place-items:center;cursor:pointer;padding:0;text-decoration:none}
+.pt-repo svg{width:14px;height:14px}
+.pt-repo:hover{color:var(--dsw-alias-label-primary,#1a1a1e);background:var(--dsw-alias-interactive-bg-hover,#83839720);border-color:var(--dsw-alias-border-l2,#81818a38)}
+.pt-repo:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#8181d9);outline-offset:2px}
+/* When both icons show, pull the gear to half an icon width (7px glyph-to-glyph) of the octocat. */
+.pt-repo:has(+ .pt-config){margin-right:-13px}
 .pt-card[data-disabled=yes]{opacity:.62}
 .pt-card[data-disabled=yes]:hover{opacity:1}
 .pt-status{display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--dsw-alias-label-secondary,#888891);flex:none}

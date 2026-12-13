@@ -1,6 +1,9 @@
 {
   "name": "dsh-plugin-organizer",
   "version": "1.2.0",
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/"
+  },
   "type": "module",
   "description": "Card-based plugin management: group by tab, search by name or package, open plugin's config from a unified entry.",
   "repository": {
