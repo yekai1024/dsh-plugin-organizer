@@ -1,11 +1,11 @@
 {
   "name": "dsh-plugin-organizer",
-  "version": "1.3.1",
+  "version": "1.4.0",
   "publishConfig": {
     "registry": "https://registry.npmjs.org/"
   },
   "type": "module",
-  "description": "Card-based plugin management: group by tab, search by name or package, open plugin's config from a unified entry.",
+  "description": "Card-based plugin management for DeepSeek Harness with grouping, search, enable and disable controls, direct access to settings, version info, and bulk updates.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/yekai1024/dsh-plugin-organizer.git"

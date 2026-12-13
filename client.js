@@ -6,6 +6,46 @@ window.__ModuleLoader__.load({
     const api = () => new URL('/api/plugin-organizer/layout', document.baseURI)
     const cssUrl = () => new URL('/api/plugin-organizer/styles.css', document.baseURI)
     const reposApi = names => new URL('/api/plugin-organizer/repos?pkgs=' + encodeURIComponent(names.join(',')), document.baseURI)
+    // Update checks reuse the host pluginManager's own listVersions/updateBundle contract (the
+    // same surface the official detail page drives): listVersions asks the registry with the
+    // host's registry plan and reads compatibility/deprecation per newer version, and
+    // updateBundle installs with rollback. Answers are cached per tab session for half an hour.
+    const UPDATES_CACHE_KEY = 'dsh-plugin-organizer.updates.v1'
+    const UPDATES_CACHE_TTL = 30 * 60 * 1000
+    function updatesCacheRead() {
+      try {
+        const raw = JSON.parse(sessionStorage.getItem(UPDATES_CACHE_KEY) || 'null')
+        return raw && typeof raw.checkedAt === 'number' && Date.now() - raw.checkedAt < UPDATES_CACHE_TTL && raw.entries && typeof raw.entries === 'object'
+          ? raw.entries : null
+      } catch { return null }
+    }
+    function updatesCacheWrite(entries) {
+      try { sessionStorage.setItem(UPDATES_CACHE_KEY, JSON.stringify({ checkedAt: Date.now(), entries })) } catch {}
+    }
+    function forgetCachedUpdate(name) {
+      try {
+        const cached = JSON.parse(sessionStorage.getItem(UPDATES_CACHE_KEY) || 'null')
+        if (!cached?.entries) return
+        delete cached.entries[name]
+        sessionStorage.setItem(UPDATES_CACHE_KEY, JSON.stringify(cached))
+      } catch {}
+    }
+
+    // The newest version the host can safely install in place of the installed one: the first
+    // listed version (newest first) that declares a bundle, accepts the running DSH version,
+    // and is neither deprecated nor a prerelease — the official detail page's candidate rule.
+    function updateCandidateOf(list) {
+      return list && list.status === 'listed'
+        ? list.versions.find(v => v.bundle && v.incompatible === undefined && v.deprecated === undefined && !v.prerelease)
+        : undefined
+    }
+    // Host-announced update steps, in the order updateBundle runs them.
+    const UPD_STEP_TEXT = {
+      checking: ['正在检查新版本…', 'Checking…'],
+      removing: ['正在移除旧版本…', 'Removing the old version…'],
+      installing: ['正在安装新版本…', 'Installing the new version…'],
+      restoring: ['正在恢复旧版本…', 'Restoring the old version…'],
+    }
     // GitHub mark (octocat silhouette, 16x16) for the per-card repository link.
     const GITHUB_PATH = 'M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z'
     async function layout(op) {
@@ -34,7 +74,8 @@ window.__ModuleLoader__.load({
       return [...forms].sort((a, b) => b.length - a.length)
     }
     function Artwork({ pkg }) {
-      const src = pkg.meta?.icon, broken = useState(null)[0], setBroken = useState(null)[1]
+      const src = pkg.meta?.icon
+      const [broken, setBroken] = useState(null)
       return src && src !== broken
         ? h('img', { src, alt:'', draggable:false, onError: () => setBroken(src) })
         : h('span', { 'aria-hidden': true }, (pkg.title.replace(/^@[^/]+\//, '')[0] || '◇').toUpperCase())
@@ -55,6 +96,14 @@ window.__ModuleLoader__.load({
         const configState = useState(() => new Set()); const configured = configState[0]; const setConfigured = configState[1]
         const sectionState = useState(() => new Set()); const sectionIds = sectionState[0]; const setSectionIds = sectionState[1]
         const repoState = useState({}); const repos = repoState[0]; const setRepos = repoState[1]
+        const updState = useState({}); const updates = updState[0]; const setUpdates = updState[1]
+        const scanState = useState(null); const scanning = scanState[0]; const setScanning = scanState[1]
+        const runState = useState(null); const running = runState[0]; const setRunning = runState[1]
+        const [batch, setBatch] = useState(null)
+        const msgState = useState(null); const updateMsg = msgState[0]; const setUpdateMsg = msgState[1]
+        const updatesRef = useRef({})
+        const scanLock = useRef(false), updateBusy = useRef(false), toggleBusy = useRef(false)
+        const appliedVersions = useRef(new Map())
         // Resolve a package to the real section id registered in Settings, or undefined.
         const sectionOf = name => {
           for (const candidate of sectionCandidates(name)) if (sectionIds.has(candidate)) return candidate
@@ -62,8 +111,113 @@ window.__ModuleLoader__.load({
         }
         const sequence = useRef(0), lock = useRef(false), alive = useRef(false)
         const reading = useRef(null), refreshPending = useRef(false)
-        async function read(keepSaveError) {
+        function setUpdateEntries(fn) { updatesRef.current = fn(updatesRef.current); setUpdates(updatesRef.current) }
+        // Ask the host for the newer versions of the named packages through a small worker pool:
+        // each listVersions call performs real registry lookups, so a few workers balance speed
+        // against hammering the registry. Answers land in `updates` and the per-tab cache.
+        async function scanUpdates(items) {
+          if (!items.length || scanLock.current || updateBusy.current) return
+          scanLock.current = true
+          setScanning({ current: 0, total: items.length })
+          let index = 0
+          const worker = async () => {
+            while (index < items.length) {
+              const { name, version } = items[index++]
+              let list
+              try {
+                const answer = await ctx.remote.pluginManager.listVersions(name, {})
+                list = answer.ok ? answer.value : { status:'refused', problem:'unknown', reason: answer.error?.message || 'unknown', attempts: [] }
+              } catch (err) { list = { status:'refused', problem:'unknown', reason: err?.message || 'network', attempts: [] } }
+              if (!alive.current) return
+              setUpdateEntries(cur => ({ ...cur, [name]: { phase:'done', list, checkedAt: Date.now(), version } }))
+              setScanning(s => s && { ...s, current: s.current + 1 })
+            }
+          }
+          await Promise.all(Array.from({ length: Math.min(4, items.length) }, worker))
           if (!alive.current) return
+          setScanning(null)
+          scanLock.current = false
+          updatesCacheWrite(updatesRef.current)
+        }
+        function recheck() {
+          if (!packages || busy || scanLock.current || updateBusy.current || toggleBusy.current) return
+          setUpdateMsg(null)
+          setUpdateEntries(() => ({}))
+          try { sessionStorage.removeItem(UPDATES_CACHE_KEY) } catch {}
+          void scanUpdates(packages.filter(p => p.update === 'registry'))
+        }
+        function updateOf(p, entries = updates) {
+          const entry = entries[p.name]
+          if (!p.version || p.update !== 'registry' || entry?.phase !== 'done' || entry.list?.installed !== p.version) return
+          const target = updateCandidateOf(entry.list)
+          if (target && target.version !== p.version) return { to: target.version, registry: entry.list.registry }
+        }
+        function updateStepText(run) {
+          const pair = UPD_STEP_TEXT[run.step] || UPD_STEP_TEXT.checking
+          return tr(pair[0], pair[1])
+        }
+        async function runUpdates(items, all = false) {
+          if (updateBusy.current || scanLock.current || toggleBusy.current || lock.current) return
+          const queue = items.flatMap(p => {
+            const target = updateOf(p, updatesRef.current)
+            return target ? [{ p, ...target }] : []
+          })
+          if (!queue.length) return
+          // Updating this organizer can unload the page, so process it last.
+          queue.sort((a, b) => Number(a.p.name === 'dsh-plugin-organizer') - Number(b.p.name === 'dsh-plugin-organizer'))
+
+          updateBusy.current = true
+          sequence.current++
+          setUpdateMsg(null)
+          const successes = [], failures = []
+          try {
+            for (const { p, to, registry } of queue) {
+              if (!alive.current) break
+              const from = p.version
+              const requestId = globalThis.crypto?.randomUUID?.() || String(Date.now()) + '-' + Math.random()
+              if (all) setBatch({ current: successes.length + failures.length + 1, total: queue.length })
+              setRunning({ name: p.name, requestId, step: 'checking' })
+              try {
+                const answer = await ctx.remote.pluginManager.updateBundle(p.name, to, { requestId, registry })
+                const value = answer.ok ? answer.value : undefined
+                const application = value?.result?.application
+                if (application !== 'applied' && application !== 'restart-required') {
+                  throw Error(value?.result?.error?.diagnostic || value?.result?.error?.code || answer.error?.message
+                    || tr('更新未完成。', 'Update did not complete.'))
+                }
+                successes.push({ title: p.title, from: value.from || from, to, restart: application === 'restart-required' })
+                forgetCachedUpdate(p.name)
+                if (!alive.current) break
+                appliedVersions.current.set(p.name, { from, to })
+                setUpdateEntries(cur => { const next = { ...cur }; delete next[p.name]; return next })
+                setPackages(current => current.map(plugin => plugin.name === p.name ? { ...plugin, version: to } : plugin))
+              } catch (err) {
+                failures.push({ title: p.title, detail: err?.message || tr('更新未完成。', 'Update did not complete.') })
+              }
+            }
+            if (!alive.current) return
+            const pendingRestart = successes.filter(item => item.restart).map(item => item.title)
+            const updated = successes[0]
+            const summary = all ? tr('已更新 ' + successes.length + ' 个，失败 ' + failures.length + ' 个。',
+              'Updated ' + successes.length + ' · Failed ' + failures.length + '.')
+              : updated ? tr('已更新 ', 'Updated ') + updated.title + ' ' + updated.from + ' → ' + updated.to + tr('。', '.')
+              : tr('更新失败。', 'Update failed.')
+            const restart = !pendingRestart.length ? '' : all
+              ? tr('重启 DeepSeek Harness 后，' + pendingRestart.join('、') + ' 的更新将生效。',
+                'Restart DeepSeek Harness to apply updates for ' + pendingRestart.join(', ') + '.')
+              : tr('重启 DeepSeek Harness 后生效。', 'Restart DeepSeek Harness to apply the update.')
+            setUpdateMsg({ ok: !failures.length, text: [summary, restart].filter(Boolean).join(' '), failures })
+          } finally {
+            updateBusy.current = false
+            if (alive.current) {
+              setRunning(null)
+              setBatch(null)
+              void read()
+            }
+          }
+        }
+        async function read(keepSaveError) {
+          if (!alive.current || updateBusy.current) return
           if (lock.current) { refreshPending.current = true; return }
           const seq = ++sequence.current
           reading.current = seq
@@ -73,7 +227,13 @@ window.__ModuleLoader__.load({
             const data = results[0], response = results[1]
             if (!response.ok) throw Error('load')
             if (seq !== sequence.current || !alive.current || lock.current) return
-            const cards = response.value.filter(p => p.installed).map(p => ({ ...p, title: (p.meta?.title && ctx.locale.resolveText(p.meta.title)) || p.name }))
+            const cards = response.value.filter(p => p.installed).map(p => {
+              const applied = appliedVersions.current.get(p.name)
+              // The host can briefly report the old version, especially when activation needs a restart.
+              const version = applied && applied.from === p.version ? applied.to : p.version
+              if (applied && applied.from !== p.version) appliedVersions.current.delete(p.name)
+              return { ...p, version, title: (p.meta?.title && ctx.locale.resolveText(p.meta.title)) || p.name }
+            })
             setPackages(cards.sort((a, b) => a.title.localeCompare(b.title)))
             setLib(data)
             // Best-effort GitHub lookup; card badges hide themselves when a package has no repo.
@@ -84,7 +244,7 @@ window.__ModuleLoader__.load({
                 if (repoRes.ok && seq === sequence.current && alive.current) setRepos(await repoRes.json())
               } catch {}
             }
-            if (!keepSaveError) setErr('')
+            if (!keepSaveError && seq === sequence.current && alive.current) setErr('')
           } catch (err) { if (seq === sequence.current && alive.current) setErr(current => keepSaveError && current ? current : 'load') } finally { if (reading.current === seq) reading.current = null }
         }
         useEffect(() => {
@@ -94,8 +254,19 @@ window.__ModuleLoader__.load({
           const off = ctx.remote.$on('plugin-manager/changed', refreshList)
           const reset = ctx.on('connection/reset', refreshList)
           window.addEventListener('focus', refreshList)
-          return () => { alive.current = false; sequence.current++; off(); reset(); window.removeEventListener('focus', refreshList) }
-        }, [reload])
+          return () => { alive.current = false; sequence.current++; scanLock.current = false; off(); reset(); window.removeEventListener('focus', refreshList) }
+        }, [])
+        useEffect(() => { if (reload) void read() }, [reload])
+        // Seed the previous session's update checks; the packages effect below drops entries
+        // that no longer match the installed version before rescanning what is left.
+        useEffect(() => { const cached = updatesCacheRead(); if (cached) setUpdateEntries(() => cached) }, [])
+        // Follow the host's announced steps of the running update so the card shows live progress.
+        useEffect(() => {
+          const offUpd = ctx.remote.$on('plugin-manager/update-state', progress => {
+            setRunning(r => r && r.requestId === progress.requestId ? { ...r, step: progress.step } : r)
+          })
+          return offUpd
+        }, [])
         // Mirror the official config ledger: bundle-level configuration is keyed by package name.
         useEffect(() => {
           const sync = () => {
@@ -119,12 +290,25 @@ window.__ModuleLoader__.load({
           sync()
           try { return ctx.slots.subscribe('settings.section', sync) } catch { return undefined }
         }, [])
+        // Discard checks for packages that have left the list or changed installed version.
+        useEffect(() => {
+          if (!packages || scanLock.current || updateBusy.current) return
+          const keep = {}
+          for (const p of packages) {
+            const e = updatesRef.current[p.name]
+            if (p.update === 'registry' && e && (Object.hasOwn(e, 'version') ? e.version === p.version
+              : e.list?.status !== 'listed' || e.list.installed === p.version)) keep[p.name] = e
+          }
+          if (Object.keys(keep).length !== Object.keys(updatesRef.current).length) setUpdateEntries(() => keep)
+          void scanUpdates(packages.filter(p => p.update === 'registry' && !Object.hasOwn(keep, p.name)))
+        }, [packages, scanning, running, batch])
         const term = query.trim().toLowerCase()
-        // Virtual tabs: ALL (default) -> Ungrouped -> Disabled -> user groups. Fixed order; virtual tabs accept drops but reassign membership only.
-        const ALL_TAB = '__all__', ROOT_TAB = null, DISABLED_TAB = '__disabled__'
+        // Virtual tabs: ALL (default) -> Ungrouped -> Updatable -> Disabled -> user groups. Fixed
+        // order; virtual tabs accept drops on their grid but reassign membership only.
+        const ALL_TAB = '__all__', ROOT_TAB = null, DISABLED_TAB = '__disabled__', UPD_TAB = '__update__'
         function switchTab(id) { setTab(id); view.tab = id; setQuery(''); view.query = ''; setEdit(null) }
         async function change(op) {
-          if (lock.current) return
+          if (lock.current || updateBusy.current) return
           refreshPending.current = refreshPending.current || reading.current !== null
           lock.current = true; setBusy(true); sequence.current++; setErr('')
           try {
@@ -152,8 +336,8 @@ window.__ModuleLoader__.load({
             onDrop(e) { e.preventDefault(); setOver(undefined); const pkg = e.dataTransfer.getData(dragType); if (packages && packages.some(p => p.name === pkg)) change({ type:'move', pkg, id }) }
           }
         }
-        function editing(type, g) { setErr(''); setName(g ? g.name : ''); setEdit({ type, id: g ? g.id : undefined }) }
-        function removing(g) { setErr(''); setName(g.name); setEdit({ type: 'remove', id: g.id }) }
+        function editing(type, g) { if (updateBusy.current) return; setErr(''); setName(g ? g.name : ''); setEdit({ type, id: g ? g.id : undefined }) }
+        function removing(g) { if (updateBusy.current) return; setErr(''); setName(g.name); setEdit({ type: 'remove', id: g.id }) }
         const groupOf = p => lib.groups.find(g => g.id === lib.members[p.name])
         const belongs = (p, id) => (groupOf(p) ? groupOf(p).id : null) === id
         // Toggle semantics mirror the official UI: read-only or errored-unavailable bundles cannot switch.
@@ -207,58 +391,82 @@ window.__ModuleLoader__.load({
         }
         function card(p) {
           const group = groupOf(p)
-          const disabled = !(p.enabled && !p.error && p.availability !== 'missing')
-          const status = disabled ? (p.error || p.availability === 'missing' ? tr('异常', 'Needs attention') : tr('已停用', 'Disabled')) : tr('已启用', 'Enabled')
+          const needsAttention = !!p.error || p.availability === 'missing'
+          const disabled = !p.enabled || needsAttention
+          const status = needsAttention ? tr('异常', 'Needs attention') : disabled ? tr('已停用', 'Disabled') : tr('已启用', 'Enabled')
           const toggleable = canToggle(p)
           const toggling = pendingPkg === p.name
           const sid = sectionOf(p.name)
           const hasConfig = (configured.has(p.name) || sid !== undefined) && !disabled
-          return h('article', { key: p.name, className:'pt-card', draggable: !busy && !toggling, 'data-pkg': p.name, 'data-disabled': disabled ? 'yes' : undefined,
+          const target = updateOf(p)
+          const mine = running?.name === p.name
+          const installed = p.version || tr('版本未知', 'Unknown version')
+          const version = showingUpdates && target ? installed + ' → ' + target.to : installed
+          return h('article', { key: p.name, className:'pt-card', draggable: !busy && !upgradeInProgress && !toggling, 'data-pkg': p.name, 'data-disabled': disabled ? 'yes' : undefined,
             onDragStart(e) { e.dataTransfer.setData(dragType, p.name); e.dataTransfer.effectAllowed = 'move' },
             onDragEnd() { setOver(undefined) } },
             h('div', { className:'pt-cardbody', onClick: () => openPackage(p.name), title: p.name },
-              h('span', { className:'pt-icon' }, h(Artwork, { pkg: p })),
+              h('span', { className:'pt-artwork' },
+                h('span', { className:'pt-icon' }, h(Artwork, { pkg: p })),
+                target && !showingUpdates ? h('button', { type:'button', className:'pt-upd',
+                  'aria-label': tr('可更新', 'Updatable') + ' · ' + p.title,
+                  title: installed + ' → ' + target.to,
+                  onClick(e) { e.stopPropagation(); switchTab(UPD_TAB) } },
+                  h('svg', { viewBox:'0 0 12 12', width:'11', height:'11', fill:'currentColor', 'aria-hidden':true },
+                    h('path', { d:'M6 2 2.25 5.75l1 1L5.2 4.8v5h1.6v-5l1.95 1.95 1-1z' }))) : null),
               h('span', { className:'pt-copy' },
                 h('strong', null, p.title),
                 h('small', null, p.name)),
-              repos[p.name] ? h('a', { className:'pt-repo', href: repos[p.name], target:'_blank', rel:'noopener noreferrer', draggable: false,
-                'aria-label': 'GitHub · ' + p.title, title: 'GitHub',
-                onClick(e) { e.stopPropagation() } },
-                h('svg', { viewBox:'0 0 16 16', width:'14', height:'14', fill:'currentColor', 'aria-hidden':true },
-                  h('path', { d: GITHUB_PATH }))) : null,
-              hasConfig ? h('button', { type:'button', className:'pt-config',
-                'aria-label': tr('配置', 'Configure') + ' · ' + p.title,
-                title: tr('配置', 'Configure'),
-                onClick(e) { e.stopPropagation(); sid !== undefined ? openSection(sid) : openConfig(p.name) } },
-                h('svg', { viewBox:'0 0 24 24', width:'14', height:'14', fill:'none', stroke:'currentColor', 'stroke-width':'2', 'stroke-linecap':'round', 'stroke-linejoin':'round', 'aria-hidden':true },
-                  h('circle', { cx:'12', cy:'12', r:'3' }),
-                  h('path', { d:'M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68 1.65 1.65 0 0 0 10 3.17V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.32 9c.14.36.43.64.79.79H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z' }))) : null),
-            h('span', { className:'pt-status', title: status },
-              h('i', { 'data-ok': !disabled ? 'yes' : undefined, 'data-busy': toggling ? 'yes' : undefined }), status),
-            toggleable ? h('button', { type:'button', className:'pt-toggle', role:'switch', 'aria-checked': !disabled, 'aria-busy': toggling ? 'true' : undefined, 'aria-label': (disabled ? tr('启用','Enable') : tr('停用','Disable')) + ' · ' + p.title,
-              'data-on': !disabled ? 'yes' : undefined, disabled: busy || toggling,
-              title: disabled ? tr('启用','Enable') : tr('停用','Disable'),
-              onClick(e) {
-                e.stopPropagation()
-                const target = disabled // switch to the opposite of the displayed state: enabled card -> disable, disabled card -> enable
-                setPendingPkg(p.name)
-                void Promise.resolve(ctx.remote.pluginManager.setBundleEnabled(p.name, target)).then(result => {
-                  if (result && result.ok && (result.value.application === 'applied' || result.value.application === 'restart-required')) {
-                    setReload(v => v + 1)
-                  } else {
-                    setErr('toggle')
-                  }
-                }).catch(() => setErr('toggle')).finally(() => setPendingPkg(null))
-              } }) : null,
+              h('span', { className:'pt-cardicons' },
+                repos[p.name] ? h('a', { className:'pt-repo', href: repos[p.name], target:'_blank', rel:'noopener noreferrer', draggable: false,
+                  'aria-label': 'GitHub · ' + p.title, title: 'GitHub',
+                  onClick(e) { e.stopPropagation() } },
+                  h('svg', { viewBox:'0 0 16 16', width:'14', height:'14', fill:'currentColor', 'aria-hidden':true },
+                    h('path', { d: GITHUB_PATH }))) : null,
+                hasConfig ? h('button', { type:'button', className:'pt-config',
+                  'aria-label': tr('配置', 'Configure') + ' · ' + p.title,
+                  title: tr('配置', 'Configure'),
+                  onClick(e) { e.stopPropagation(); sid !== undefined ? openSection(sid) : openConfig(p.name) } },
+                  h('svg', { viewBox:'0 0 24 24', width:'14', height:'14', fill:'none', stroke:'currentColor', 'stroke-width':'2', 'stroke-linecap':'round', 'stroke-linejoin':'round', 'aria-hidden':true },
+                    h('circle', { cx:'12', cy:'12', r:'3' }),
+                    h('path', { d:'M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68 1.65 1.65 0 0 0 10 3.17V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.32 9c.14.36.43.64.79.79H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z' }))) : null)),
+            h('div', { className:'pt-meta' },
+              h('span', { className:'pt-status', title: status },
+                h('i', { 'aria-hidden':true, 'data-ok': !disabled ? 'yes' : undefined, 'data-error': needsAttention ? 'yes' : undefined, 'data-busy': toggling ? 'yes' : undefined }), status),
+              h('span', { className:'pt-version', title: version, 'data-update': showingUpdates && target ? 'yes' : undefined }, version),
+              showingUpdates && target ? h('button', { type:'button', className:'pt-action pt-update', disabled: updatesLocked,
+                'aria-label': (mine ? tr('更新中', 'Updating') : tr('更新', 'Update')) + ' · ' + p.title,
+                onClick: () => { void runUpdates([p]) } }, tr('更新','Update')) : null),
+            mine ? h('div', { className:'pt-cardprogress' }, updateStepText(running)) : null,
             h('footer', { className:'pt-cardfoot' },
-              h('select', { 'aria-label': tr('移动到','Move') + ' · ' + p.title, value: group ? group.id : '-root', disabled: busy || toggling,
+              toggleable ? h('button', { type:'button', className:'pt-toggle', role:'switch', 'aria-checked': !disabled, 'aria-busy': toggling ? 'true' : undefined, 'aria-label': (disabled ? tr('启用','Enable') : tr('停用','Disable')) + ' · ' + p.title,
+                'data-on': !disabled ? 'yes' : undefined, disabled: busy || !!pendingPkg || upgradeInProgress,
+                title: disabled ? tr('启用','Enable') : tr('停用','Disable'),
+                onClick(e) {
+                  e.stopPropagation()
+                  if (updateBusy.current || toggleBusy.current || lock.current) return
+                  toggleBusy.current = true
+                  setPendingPkg(p.name)
+                  void Promise.resolve().then(() => ctx.remote.pluginManager.setBundleEnabled(p.name, disabled)).then(result => {
+                    if (!alive.current) return
+                    if (result && result.ok && (result.value.application === 'applied' || result.value.application === 'restart-required')) {
+                      setReload(v => v + 1)
+                    } else {
+                      setErr('toggle')
+                    }
+                  }).catch(() => { if (alive.current) setErr('toggle') }).finally(() => {
+                    toggleBusy.current = false
+                    if (alive.current) setPendingPkg(null)
+                  })
+                } }) : null,
+              h('select', { 'aria-label': tr('移动到','Move') + ' · ' + p.title, value: group ? group.id : '-root', disabled: busy || toggling || upgradeInProgress,
                 onChange(e) { const next = e.target.value === '-root' ? null : e.target.value; if (next !== (group ? group.id : null)) change({ type:'move', pkg: p.name, id: next }) } },
                 h('option', { value:'-root' }, tr('未分组','Ungrouped')),
                 lib.groups.map(g => h('option', { key: g.id, value: g.id }, g.name)))))
           }
         // Tab bar: one tab per group plus Ungrouped. Click switches instantly; drop onto a tab reassigns; double-click renames.
         function tabButton(id, label, count) {
-          const virtual = id === ALL_TAB || id === DISABLED_TAB
+          const virtual = id === ALL_TAB || id === UPD_TAB || id === DISABLED_TAB
           return h('button', { key: id || 'root', type:'button', className:'pt-tab', role:'tab',
             'aria-selected': tab === id, 'data-active': tab === id ? 'yes' : undefined,
             ...(virtual ? {} : dropProps(id)),
@@ -268,31 +476,47 @@ window.__ModuleLoader__.load({
             h('span', { className:'pt-tablabel' }, label),
             h('span', { className:'pt-tabcount' }, count))
         }
+        const showingUpdates = tab === UPD_TAB && !term
+        const upgradeInProgress = !!running || !!batch
+        const updatesLocked = busy || !!pendingPkg || !!scanning || upgradeInProgress
+        const updatablePackages = packages ? packages.filter(p => updateOf(p)) : []
         const visible = lib && packages ? packages.filter(p => term ? (p.title + ' ' + p.name).toLowerCase().includes(term)
           : tab === ALL_TAB ? true
+          : tab === UPD_TAB ? !!updateOf(p)
           : tab === DISABLED_TAB ? !(p.enabled && !p.error && p.availability !== 'missing')
           : belongs(p, tab)) : []
-        const root = tr('未分组','Ungrouped'), disabledTab = tr('已停用','Disabled'), allTab = tr('全部','All')
-        const countIn = id => packages ? packages.filter(p => id === ALL_TAB ? true : id === DISABLED_TAB ? !(p.enabled && !p.error && p.availability !== 'missing') : belongs(p, id)).length : 0
-        const activeName = tab === ALL_TAB ? allTab : tab === DISABLED_TAB ? disabledTab : (lib && lib.groups.find(g => g.id === tab) ? lib.groups.find(g => g.id === tab).name : root)
+        const root = tr('未分组','Ungrouped'), disabledTab = tr('已停用','Disabled'), allTab = tr('全部','All'), updTab = tr('可更新','Updatable')
+        const gitCount = packages ? packages.filter(p => p.update === 'git').length : 0
+        const countIn = id => id === UPD_TAB ? updatablePackages.length : packages ? packages.filter(p => id === ALL_TAB ? true : id === DISABLED_TAB ? !(p.enabled && !p.error && p.availability !== 'missing') : belongs(p, id)).length : 0
+        const activeName = tab === ALL_TAB ? allTab : tab === UPD_TAB ? updTab : tab === DISABLED_TAB ? disabledTab : (lib && lib.groups.find(g => g.id === tab) ? lib.groups.find(g => g.id === tab).name : root)
         const activeGroup = lib && tab && lib.groups.find(g => g.id === tab)
+        const layoutLocked = busy || upgradeInProgress
+        const batchProgress = batch ? tr('更新中 ', 'Updating ') + batch.current + '/' + batch.total : ''
         return h('section', { className:'pt-page' },
           h('header', { className:'pt-header' },
-            h('input', { type:'search', className:'pt-search', placeholder: tr('搜索插件…','Search plugins…'), value: query,
+            h('input', { type:'search', className:'pt-search', 'aria-label': tr('搜索插件','Search plugins'), placeholder: tr('搜索插件…','Search plugins…'), value: query,
               onChange(e) { setQuery(e.target.value); view.query = e.target.value } }),
             activeGroup && !term ? h('span', { className:'pt-groupactions' },
-              h('button', { type:'button', className:'pt-action', onClick: () => editing('rename', activeGroup), disabled: busy }, tr('重命名分组','Rename group')),
-              h('button', { type:'button', className:'pt-action', 'data-danger':'yes', onClick: () => removing(activeGroup), disabled: busy }, tr('删除分组','Delete group'))) : null,
-            h('button', { type:'button', className:'pt-new', onClick: () => editing('create'), disabled: busy || !lib }, tr('新建分组','New group'))),
+              h('button', { type:'button', className:'pt-action', onClick: () => editing('rename', activeGroup), disabled: layoutLocked }, tr('重命名分组','Rename group')),
+              h('button', { type:'button', className:'pt-action', 'data-danger':'yes', onClick: () => removing(activeGroup), disabled: layoutLocked }, tr('删除分组','Delete group'))) : null,
+            h('button', { type:'button', className: showingUpdates ? 'pt-action' : 'pt-new', onClick: () => editing('create'), disabled: layoutLocked || !lib }, tr('新建分组','New group'))),
           edit ? h('form', { className:'pt-form', onSubmit(e) { e.preventDefault(); change(edit.type === 'remove' ? edit : { ...edit, name }) } },
             edit.type === 'remove'
               ? h('span', null, tr('删除此分组？其中的插件会移回未分组。','Remove this group? Its plugins return to Ungrouped.'), ' · ', name)
               : h('input', { autoFocus: true, required: true, maxLength: 64, value: name, 'aria-label': tr('分组名称','Group name'), placeholder: tr('分组名称','Group name'), onChange(e) { setName(e.target.value) } }),
-            h('button', { type:'submit', disabled: busy || (edit.type !== 'remove' && !name.trim()) }, edit.type === 'remove' ? tr('删除','Remove') : tr('保存','Save')),
-            h('button', { type:'button', onClick: () => setEdit(null) }, tr('取消','Cancel'))) : null,
+            h('button', { type:'submit', className:'pt-new', disabled: layoutLocked || (edit.type !== 'remove' && !name.trim()) }, edit.type === 'remove' ? tr('删除','Remove') : tr('保存','Save')),
+            h('button', { type:'button', className:'pt-action', onClick: () => setEdit(null) }, tr('取消','Cancel'))) : null,
           error ? h('div', { role:'alert', className:'pt-alert' },
             ({ load: tr('无法读取插件或分组。','Could not load plugins or groups.'), duplicate: tr('已有同名分组。','Group name already exists.'), missing: tr('分组已变更，请刷新。','Group changed. Refresh to continue.'), save: tr('未保存，请重试。','Could not save. Please retry.'), toggle: tr('切换未生效：该插件可能受管理保护，请到插件详情页操作。','Toggle did not apply: this plugin may be managed/protected. Use its detail page instead.'), invalid: tr('操作被拒绝：参数无效或会话过期，请刷新页面重试。','Operation rejected: invalid parameter or expired session. Refresh the page and retry.'), limit: tr('数量已达上限。','Limit reached.'), name: tr('名称无效。','Invalid name.'), order: tr('顺序无效。','Invalid order.') })[error],
-            h('button', { type:'button', onClick: () => setReload(reload + 1) }, tr('刷新','Refresh'))) : null,
+            h('button', { type:'button', className:'pt-action', disabled: upgradeInProgress, onClick: () => setReload(v => v + 1) }, tr('刷新','Refresh'))) : null,
+          updateMsg ? h('div', { role: updateMsg.ok ? 'status' : 'alert', className:'pt-alert', 'data-ok': updateMsg.ok ? 'yes' : undefined },
+            h('div', { className:'pt-alerttext' },
+              h('div', null, updateMsg.text),
+              updateMsg.failures.length ? h('ul', { className:'pt-updateerrors' }, updateMsg.failures.map((failure, index) =>
+                h('li', { key:index }, h('strong', null, failure.title), ' · ', failure.detail))) : null),
+            h('button', { type:'button', className:'pt-action', onClick: () => setUpdateMsg(null) }, tr('关闭','Dismiss'))) : null,
+          upgradeInProgress ? h('div', { className:'pt-live', 'data-compact': showingUpdates ? 'yes' : undefined, role:'status' },
+            [batchProgress, running && running.name, running && updateStepText(running)].filter(Boolean).join(' · ')) : null,
           tab === DISABLED_TAB && !term ? h('p', { className:'pt-hint' }, tr('这里是全部已停用或异常的插件；拖动不会改变停用状态，只会调整其分组归属。','All disabled or errored plugins live here; dropping only changes group membership, never enable state.')) : null,
           !lib || !packages
             ? (!error ? h('p', { className:'pt-loading' }, tr('正在读取…','Loading…')) : null)
@@ -300,12 +524,28 @@ window.__ModuleLoader__.load({
               !term ? h('div', { className:'pt-tabbar', role:'tablist' },
                 tabButton(ALL_TAB, allTab, countIn(ALL_TAB)),
                 tabButton(ROOT_TAB, root, countIn(ROOT_TAB)),
+                tabButton(UPD_TAB, updTab, countIn(UPD_TAB)),
                 tabButton(DISABLED_TAB, disabledTab, countIn(DISABLED_TAB)),
                 lib.groups.map(g => tabButton(g.id, g.name, countIn(g.id)))) : null,
-              h('h3', { className:'pt-heading' }, term ? tr('搜索结果','Search results') + ' · ' + visible.length : activeName + ' · ' + visible.length),
+              h('div', { className:'pt-sectionbar' },
+                h('div', null,
+                  h('h3', { className:'pt-heading' }, term ? tr('搜索结果','Search results') + ' · ' + visible.length
+                    : showingUpdates ? updTab : activeName + ' · ' + visible.length),
+                  showingUpdates && gitCount ? h('p', { className:'pt-hint' },
+                    tr(gitCount + ' 个 Git 来源插件需在详情页更新。', gitCount === 1
+                      ? 'Update the Git-installed plugin from its details page.'
+                      : 'Update the ' + gitCount + ' Git-installed plugins from their details pages.')) : null),
+                showingUpdates ? h('div', { className:'pt-updateactions' },
+                  h('button', { type:'button', className:'pt-action', onClick: recheck, disabled: updatesLocked },
+                    scanning ? tr('检查中 ', 'Checking ') + scanning.current + '/' + scanning.total : tr('检查更新', 'Check updates')),
+                  h('button', { type:'button', className:'pt-new', onClick: () => { void runUpdates(updatablePackages, true) },
+                    disabled: updatesLocked || !updatablePackages.length },
+                    batchProgress || tr('全部更新', 'Update all') + (updatablePackages.length ? ' (' + updatablePackages.length + ')' : ''))) : null),
               h('div', { className:'pt-grid', ...(!term ? dropProps(tab) : {}) },
                 visible.map(card),
-                !visible.length ? h('p', { className:'pt-empty' }, term ? tr('没有匹配的插件。','No matching plugins.') : tr('这里还没有插件。把插件卡片拖到上方标签页即可归类。','No plugins here yet. Drag plugin cards onto a tab above to group them.')) : null)))
+                !visible.length ? h('p', { className:'pt-empty' }, term ? tr('没有匹配的插件。','No matching plugins.')
+                  : showingUpdates ? (scanning ? tr('正在查找可用更新…', 'Looking for updates…') : tr('当前没有可用更新。', 'No updates available.'))
+                  : tr('这里还没有插件。把插件卡片拖到上方标签页即可归类。','No plugins here yet. Drag plugin cards onto a tab above to group them.')) : null)))
       }
     }
     return { inject:['slots','locale','remote','remote.pluginManager'], apply(ctx) {

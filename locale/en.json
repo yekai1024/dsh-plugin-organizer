@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Plugin Organizer",
-    "description": "Card-based plugin management: group by tab, search by name or package, open plugin's config from a unified entry."
+    "description": "Card-based plugin management for DeepSeek Harness with grouping, search, enable and disable controls, direct access to settings, version info, and bulk updates."
   }
 }
