@@ -1,3 +1,5 @@
+![Social preview](./asssets/github-social-preview.jpg)
+
 # 插件管理
 
 DeepSeek Harness 的卡片式插件管理工具，支持分组、搜索、启停、直达配置、查看版本和批量更新。
