@@ -3,10 +3,13 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { apply as applyStyles } from './styles.server.js'
 
-export const inject = ['connection', 'webServer', 'profileContext']
-const route = '/plugin-organizer/api/layout'
-const reposRoute = '/plugin-organizer/api/repos'
+export const inject = ['webServer', 'profileContext']
+const route = '/api/plugin-organizer/layout'
+const reposRoute = '/api/plugin-organizer/repos'
 const invalid = (code, status = 400) => Object.assign(new Error(code), { status })
+// Auth note (DSH 0.3.0+): webServer admission is "required" by default — the host answers
+// unauthenticated requests itself (401/403) before the handler runs, so no in-handler check.
+// The old ctx.connection.requestRejection() was removed in 0.3.0 and must not be called.
 
 // Persistent data: group names and package membership only. No installer or loader writes.
 export function createLibrary(directory, legacyDirectory) {
@@ -104,8 +107,6 @@ export function apply(ctx) {
   )
   ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: route, async handler(req, res) {
     const send = (status, body) => { res.writeHead(status, { 'Content-Type':'application/json', 'Cache-Control':'no-store' }); res.end(JSON.stringify(body)) }
-    const rejected = ctx.connection.requestRejection(req)
-    if (rejected !== undefined) return send(rejected, { error:'denied' })
     try {
       if (req.method === 'GET') return send(200, await library())
       if (req.method !== 'POST') return send(405, { error:'method' })
@@ -122,8 +123,6 @@ export function apply(ctx) {
   // installed package's manifest from the profile's node_modules and map name -> repo URL.
   ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: reposRoute, async handler(req, res) {
     const send = (status, body) => { res.writeHead(status, { 'Content-Type':'application/json', 'Cache-Control':'no-store' }); res.end(JSON.stringify(body)) }
-    const rejected = ctx.connection.requestRejection(req)
-    if (rejected !== undefined) return send(rejected, { error:'denied' })
     if (req.method !== 'GET') return send(405, { error:'method' })
     const query = new URL(req.url, 'https://localhost').searchParams
     const names = [...new Set((query.get('pkgs') || '').split(',').map(s => s.trim()).filter(s => s.length <= 214 && /^(?:@[a-z0-9._~-]+\/)?[a-z0-9._~-]+$/i.test(s)))].slice(0, 200)

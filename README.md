@@ -23,6 +23,12 @@
 dsh plugin --profile desktop add github:yekai1024/dsh-plugin-organizer
 ```
 
+> **老版本 DSH**（`0.2.x` 及更早）：本版本（v1.3.0+）依赖 `0.3.0` 的宿主准入机制，请安装 v1.2 版本：
+>
+> ```sh
+> dsh plugin --profile desktop add dsh-plugin-organizer@1.2.0
+> ```
+
 ## 使用
 
 1. 打开 DeepSeek Harness 的插件管理页，切换到标签栏末尾的「插件管理」。页面默认显示「全部」。
@@ -38,4 +44,4 @@ dsh plugin --profile desktop add github:yekai1024/dsh-plugin-organizer
 - 「已停用」也会列出运行异常的插件。拖拽只改变分组，不会启用或停用插件。
 
 安装后重启 DeepSeek Harness。
-要求 DeepSeek Harness `0.2.2-rc.2` 或更新版本。
+要求 DeepSeek Harness `0.3.0-rc.1` 或更新版本。

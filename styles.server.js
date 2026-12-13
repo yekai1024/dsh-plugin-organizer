@@ -1,9 +1,9 @@
 import fs from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 
-// Serves the stylesheet next to this module as /plugin-organizer/styles.css
+// Serves the stylesheet next to this module as /api/plugin-organizer/styles.css
 export const inject = ['webServer']
-const route = '/plugin-organizer/styles.css'
+const route = '/api/plugin-organizer/styles.css'
 
 export function apply(ctx) {
   const file = fileURLToPath(new URL('./styles.css', import.meta.url))
