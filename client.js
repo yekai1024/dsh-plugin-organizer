@@ -80,6 +80,110 @@ window.__ModuleLoader__.load({
         ? h('img', { src, alt:'', draggable:false, onError: () => setBroken(src) })
         : h('span', { 'aria-hidden': true }, (pkg.title.replace(/^@[^/]+\//, '')[0] || '◇').toUpperCase())
     }
+    // Enabled in the same sense the card's status uses: switched on and not missing/broken.
+    function isEnabled(p) {
+      return !!p.enabled && !p.error && p.availability !== 'missing'
+    }
+    // Bulk-update scope menu. Mirrors the host Menu's compact card, row height, and keyboard
+    // contract (Enter/Space/Arrow keys, Escape returns focus, outside press dismisses).
+    function BulkUpdateMenu({ options, total, disabled, progress, tr }) {
+      const [open, setOpen] = useState(false)
+      const rootRef = useRef(null)
+      const triggerRef = useRef(null)
+      const itemsRef = useRef([])
+      const menuId = 'pt-bulk-update-menu'
+      function close(restoreFocus) {
+        setOpen(false)
+        if (restoreFocus) triggerRef.current?.focus()
+      }
+      useEffect(() => {
+        if (!open) return
+        const first = options.findIndex(option => !option.disabled)
+        if (first >= 0) itemsRef.current[first]?.focus()
+      }, [open])
+      useEffect(() => {
+        if (!open) return
+        const onPointerDown = event => {
+          if (event.target instanceof Node && !rootRef.current?.contains(event.target)) setOpen(false)
+        }
+        const onWindowBlur = () => setOpen(false)
+        document.addEventListener('pointerdown', onPointerDown)
+        window.addEventListener('blur', onWindowBlur)
+        return () => {
+          document.removeEventListener('pointerdown', onPointerDown)
+          window.removeEventListener('blur', onWindowBlur)
+        }
+      }, [open])
+      useEffect(() => { if (disabled && open) setOpen(false) }, [disabled, open])
+      function focusItem(event) {
+        const enabled = options.map((option, index) => option.disabled ? -1 : index).filter(index => index >= 0)
+        if (!enabled.length) return
+        const current = itemsRef.current.indexOf(event.target)
+        const position = enabled.indexOf(current)
+        let next = position
+        if (event.key === 'Home') next = 0
+        else if (event.key === 'End') next = enabled.length - 1
+        else if (event.key === 'ArrowDown') next = position < 0 ? 0 : (position + 1) % enabled.length
+        else if (event.key === 'ArrowUp') next = position < 0 ? enabled.length - 1 : (position - 1 + enabled.length) % enabled.length
+        else return
+        event.preventDefault()
+        itemsRef.current[enabled[next]]?.focus()
+      }
+      function onMenuKeyDown(event) {
+        if (event.key === 'Escape') { event.preventDefault(); close(true) }
+        else if (event.key === 'Tab') {
+          event.preventDefault()
+          if (event.shiftKey) close(true)
+          else if (event.target instanceof HTMLElement && event.target.getAttribute('role') === 'menuitem') event.target.click()
+          else close(true)
+        }
+        else focusItem(event)
+      }
+      function onTriggerKeyDown(event) {
+        if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && !disabled) {
+          event.preventDefault()
+          if (!open) setOpen(true)
+          else {
+            const enabled = options.map((option, index) => option.disabled ? -1 : index).filter(index => index >= 0)
+            const target = event.key === 'ArrowDown' ? enabled[0] : enabled[enabled.length - 1]
+            if (target !== undefined) itemsRef.current[target]?.focus()
+          }
+        } else if (event.key === 'Tab' && open) {
+          event.preventDefault()
+          if (event.shiftKey) setOpen(false)
+          else {
+            const first = options.findIndex(option => !option.disabled)
+            if (first >= 0) itemsRef.current[first]?.focus()
+          }
+        } else if (event.key === 'Escape' && open) {
+          event.preventDefault()
+          setOpen(false)
+        }
+      }
+      function select(option) {
+        if (option.disabled) return
+        setOpen(false)
+        triggerRef.current?.focus()
+        option.onSelect()
+      }
+      const label = progress || tr('批量更新', 'Bulk update') + (total ? ' (' + total + ')' : '')
+      return h('span', { className:'pt-bulk', ref:rootRef },
+        h('button', { ref:triggerRef, type:'button', className:'pt-new pt-bulkbtn',
+          'aria-haspopup':'menu', 'aria-expanded':open, 'aria-controls': open ? menuId : undefined,
+          disabled, title: disabled ? undefined : tr('选择更新范围', 'Choose update scope'),
+          onClick() { if (!disabled) setOpen(value => !value) }, onKeyDown: onTriggerKeyDown },
+          label,
+          h('svg', { className:'pt-bulkchev', viewBox:'0 0 12 12', width:'12', height:'12', fill:'none', stroke:'currentColor',
+            'stroke-width':'1.6', 'stroke-linecap':'round', 'stroke-linejoin':'round', 'aria-hidden':true },
+            h('path', { d:'m3 4.5 3 3 3-3' }))),
+        open ? h('div', { className:'pt-bulkmenu', id:menuId, role:'menu', 'aria-label': tr('批量更新范围', 'Bulk update scope'), onKeyDown:onMenuKeyDown },
+          options.map((option, index) => h('button', { key:option.key, ref:element => { itemsRef.current[index] = element },
+            type:'button', role:'menuitem', className:'pt-bulkitem', disabled: option.disabled, tabIndex:-1,
+            title: option.disabled && !option.count ? tr('没有符合条件的可更新插件', 'No matching plugins have updates.') : undefined,
+            onClick() { select(option) } },
+            h('span', { className:'pt-bulkitemlabel' }, option.label),
+            h('span', { className:'pt-bulkitemcount' }, option.count)))) : null)
+    }
     function makePage(ctx, view, tr) {
       return function TabsPage({ openPackage }) {
         const libState = useState(null); const lib = libState[0]; const setLib = libState[1]
@@ -156,7 +260,7 @@ window.__ModuleLoader__.load({
           const pair = UPD_STEP_TEXT[run.step] || UPD_STEP_TEXT.checking
           return tr(pair[0], pair[1])
         }
-        async function runUpdates(items, all = false) {
+        async function runUpdates(items, bulk = false) {
           if (updateBusy.current || scanLock.current || toggleBusy.current || lock.current) return
           const queue = items.flatMap(p => {
             const target = updateOf(p, updatesRef.current)
@@ -175,7 +279,7 @@ window.__ModuleLoader__.load({
               if (!alive.current) break
               const from = p.version
               const requestId = globalThis.crypto?.randomUUID?.() || String(Date.now()) + '-' + Math.random()
-              if (all) setBatch({ current: successes.length + failures.length + 1, total: queue.length })
+              if (bulk) setBatch({ current: successes.length + failures.length + 1, total: queue.length })
               setRunning({ name: p.name, requestId, step: 'checking' })
               try {
                 const answer = await ctx.remote.pluginManager.updateBundle(p.name, to, { requestId, registry })
@@ -198,11 +302,11 @@ window.__ModuleLoader__.load({
             if (!alive.current) return
             const pendingRestart = successes.filter(item => item.restart).map(item => item.title)
             const updated = successes[0]
-            const summary = all ? tr('已更新 ' + successes.length + ' 个，失败 ' + failures.length + ' 个。',
+            const summary = bulk ? tr('已更新 ' + successes.length + ' 个，失败 ' + failures.length + ' 个。',
               'Updated ' + successes.length + ' · Failed ' + failures.length + '.')
               : updated ? tr('已更新 ', 'Updated ') + updated.title + ' ' + updated.from + ' → ' + updated.to + tr('。', '.')
               : tr('更新失败。', 'Update failed.')
-            const restart = !pendingRestart.length ? '' : all
+            const restart = !pendingRestart.length ? '' : bulk
               ? tr('重启 DeepSeek Harness 后，' + pendingRestart.join('、') + ' 的更新将生效。',
                 'Restart DeepSeek Harness to apply updates for ' + pendingRestart.join(', ') + '.')
               : tr('重启 DeepSeek Harness 后生效。', 'Restart DeepSeek Harness to apply the update.')
@@ -392,7 +496,7 @@ window.__ModuleLoader__.load({
         function card(p) {
           const group = groupOf(p)
           const needsAttention = !!p.error || p.availability === 'missing'
-          const disabled = !p.enabled || needsAttention
+          const disabled = !isEnabled(p)
           const status = needsAttention ? tr('异常', 'Needs attention') : disabled ? tr('已停用', 'Disabled') : tr('已启用', 'Enabled')
           const toggleable = canToggle(p)
           const toggling = pendingPkg === p.name
@@ -480,14 +584,15 @@ window.__ModuleLoader__.load({
         const upgradeInProgress = !!running || !!batch
         const updatesLocked = busy || !!pendingPkg || !!scanning || upgradeInProgress
         const updatablePackages = packages ? packages.filter(p => updateOf(p)) : []
+        const enabledUpdatablePackages = updatablePackages.filter(isEnabled)
         const visible = lib && packages ? packages.filter(p => term ? (p.title + ' ' + p.name).toLowerCase().includes(term)
           : tab === ALL_TAB ? true
           : tab === UPD_TAB ? !!updateOf(p)
-          : tab === DISABLED_TAB ? !(p.enabled && !p.error && p.availability !== 'missing')
+          : tab === DISABLED_TAB ? !isEnabled(p)
           : belongs(p, tab)) : []
         const root = tr('未分组','Ungrouped'), disabledTab = tr('已停用','Disabled'), allTab = tr('全部','All'), updTab = tr('可更新','Updatable')
-        const gitCount = packages ? packages.filter(p => p.update === 'git').length : 0
-        const countIn = id => id === UPD_TAB ? updatablePackages.length : packages ? packages.filter(p => id === ALL_TAB ? true : id === DISABLED_TAB ? !(p.enabled && !p.error && p.availability !== 'missing') : belongs(p, id)).length : 0
+        const gitPackages = packages ? packages.filter(p => p.update === 'git') : []
+        const countIn = id => id === UPD_TAB ? updatablePackages.length : packages ? packages.filter(p => id === ALL_TAB ? true : id === DISABLED_TAB ? !isEnabled(p) : belongs(p, id)).length : 0
         const activeName = tab === ALL_TAB ? allTab : tab === UPD_TAB ? updTab : tab === DISABLED_TAB ? disabledTab : (lib && lib.groups.find(g => g.id === tab) ? lib.groups.find(g => g.id === tab).name : root)
         const activeGroup = lib && tab && lib.groups.find(g => g.id === tab)
         const layoutLocked = busy || upgradeInProgress
@@ -531,16 +636,28 @@ window.__ModuleLoader__.load({
                 h('div', null,
                   h('h3', { className:'pt-heading' }, term ? tr('搜索结果','Search results') + ' · ' + visible.length
                     : showingUpdates ? updTab : activeName + ' · ' + visible.length),
-                  showingUpdates && gitCount ? h('p', { className:'pt-hint' },
-                    tr(gitCount + ' 个 Git 来源插件需在详情页更新。', gitCount === 1
-                      ? 'Update the Git-installed plugin from its details page.'
-                      : 'Update the ' + gitCount + ' Git-installed plugins from their details pages.')) : null),
+                  showingUpdates && gitPackages.length ? h('p', { className:'pt-githint' },
+                    h('span', null, tr('以下 Git 来源插件不支持批量更新，请在仓库查看最新版本后手动更新：', 'These Git-installed plugins can\'t be bulk-updated. Check their repositories for the latest version, then update manually:')),
+                    h('span', { className:'pt-gitlist' }, gitPackages.map(p => {
+                      const repo = repos[p.name]
+                      return repo
+                        ? h('a', { key:p.name, className:'pt-gitchip pt-gitlink', href:repo, target:'_blank', rel:'noopener noreferrer',
+                          title: tr('在 GitHub 查看最新版本后手动更新', 'Check GitHub for the latest version, then update manually') + ' · ' + p.name },
+                          h('svg', { viewBox:'0 0 16 16', width:'11', height:'11', fill:'currentColor', 'aria-hidden':true },
+                            h('path', { d: GITHUB_PATH })),
+                          h('span', null, p.title))
+                        : h('span', { key:p.name, className:'pt-gitchip', title:p.name }, h('span', null, p.title))
+                    }))) : null),
                 showingUpdates ? h('div', { className:'pt-updateactions' },
                   h('button', { type:'button', className:'pt-action', onClick: recheck, disabled: updatesLocked },
                     scanning ? tr('检查中 ', 'Checking ') + scanning.current + '/' + scanning.total : tr('检查更新', 'Check updates')),
-                  h('button', { type:'button', className:'pt-new', onClick: () => { void runUpdates(updatablePackages, true) },
-                    disabled: updatesLocked || !updatablePackages.length },
-                    batchProgress || tr('全部更新', 'Update all') + (updatablePackages.length ? ' (' + updatablePackages.length + ')' : ''))) : null),
+                  h(BulkUpdateMenu, { tr, total: updatablePackages.length, disabled: updatesLocked || !updatablePackages.length, progress: batchProgress,
+                    options: [
+                      { key:'all', label: tr('全量更新', 'Update all'), count: updatablePackages.length,
+                        disabled: updatesLocked || !updatablePackages.length, onSelect: () => { void runUpdates(updatablePackages, true) } },
+                      { key:'enabled', label: tr('仅更新已启用', 'Enabled only'), count: enabledUpdatablePackages.length,
+                        disabled: updatesLocked || !enabledUpdatablePackages.length, onSelect: () => { void runUpdates(enabledUpdatablePackages, true) } },
+                    ] })) : null),
               h('div', { className:'pt-grid', ...(!term ? dropProps(tab) : {}) },
                 visible.map(card),
                 !visible.length ? h('p', { className:'pt-empty' }, term ? tr('没有匹配的插件。','No matching plugins.')
