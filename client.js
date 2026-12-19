@@ -84,17 +84,45 @@ window.__ModuleLoader__.load({
     function isEnabled(p) {
       return !!p.enabled && !p.error && p.availability !== 'missing'
     }
-    // Bulk-update scope menu. Mirrors the host Menu's compact card, row height, and keyboard
-    // contract (Enter/Space/Arrow keys, Escape returns focus, outside press dismisses).
-    function BulkUpdateMenu({ options, total, disabled, progress, tr }) {
+    // Remembered bulk-update scope: the split button's main half repeats the last choice, so the
+    // preference survives reloads. An unreadable store falls back to the full scope.
+    const BULK_SCOPE_KEY = 'dsh-plugin-organizer.bulk-scope.v1'
+    function readBulkScope() {
+      try { return localStorage.getItem(BULK_SCOPE_KEY) === 'enabled' ? 'enabled' : 'all' } catch { return 'all' }
+    }
+    function rememberBulkScope(scope) {
+      try { localStorage.setItem(BULK_SCOPE_KEY, scope) } catch {}
+    }
+    // Split button, shaped like the host's primary action: the left half runs the remembered scope
+    // at once, the arrow half opens the scope menu. The menu keeps the host Menu's card, row
+    // height, and keyboard contract (arrows walk, Escape returns focus, outside press dismisses).
+    function BulkUpdateMenu({ options, locked, progress, tr }) {
       const [open, setOpen] = useState(false)
+      const [scope, setScope] = useState(readBulkScope)
       const rootRef = useRef(null)
-      const triggerRef = useRef(null)
+      const toggleRef = useRef(null)
       const itemsRef = useRef([])
       const menuId = 'pt-bulk-update-menu'
+      const current = options.find(option => option.key === scope) || options[0]
+      const anyAvailable = options.some(option => !option.disabled)
+      const mainDisabled = locked || !current || current.disabled
+      const menuDisabled = locked || !anyAvailable
+      const unavailable = tr('当前范围没有可更新的插件', 'No plugins in this scope have updates.')
       function close(restoreFocus) {
         setOpen(false)
-        if (restoreFocus) triggerRef.current?.focus()
+        if (restoreFocus) toggleRef.current?.focus()
+      }
+      function start(option) {
+        if (locked || !option || option.disabled) return
+        setOpen(false)
+        option.onSelect()
+      }
+      function choose(option) {
+        if (option.disabled) return
+        setScope(option.key)
+        rememberBulkScope(option.key)
+        close(true)
+        option.onSelect()
       }
       useEffect(() => {
         if (!open) return
@@ -114,12 +142,11 @@ window.__ModuleLoader__.load({
           window.removeEventListener('blur', onWindowBlur)
         }
       }, [open])
-      useEffect(() => { if (disabled && open) setOpen(false) }, [disabled, open])
+      useEffect(() => { if (locked && open) setOpen(false) }, [locked, open])
       function focusItem(event) {
         const enabled = options.map((option, index) => option.disabled ? -1 : index).filter(index => index >= 0)
         if (!enabled.length) return
-        const current = itemsRef.current.indexOf(event.target)
-        const position = enabled.indexOf(current)
+        const position = enabled.indexOf(itemsRef.current.indexOf(event.target))
         let next = position
         if (event.key === 'Home') next = 0
         else if (event.key === 'End') next = enabled.length - 1
@@ -134,55 +161,89 @@ window.__ModuleLoader__.load({
         else if (event.key === 'Tab') {
           event.preventDefault()
           if (event.shiftKey) close(true)
-          else if (event.target instanceof HTMLElement && event.target.getAttribute('role') === 'menuitem') event.target.click()
+          else if (event.target instanceof HTMLElement && event.target.getAttribute('role') === 'menuitemradio') event.target.click()
           else close(true)
         }
         else focusItem(event)
       }
-      function onTriggerKeyDown(event) {
-        if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && !disabled) {
-          event.preventDefault()
-          if (!open) setOpen(true)
-          else {
-            const enabled = options.map((option, index) => option.disabled ? -1 : index).filter(index => index >= 0)
-            const target = event.key === 'ArrowDown' ? enabled[0] : enabled[enabled.length - 1]
-            if (target !== undefined) itemsRef.current[target]?.focus()
-          }
-        } else if (event.key === 'Tab' && open) {
-          event.preventDefault()
-          if (event.shiftKey) setOpen(false)
-          else {
-            const first = options.findIndex(option => !option.disabled)
-            if (first >= 0) itemsRef.current[first]?.focus()
-          }
-        } else if (event.key === 'Escape' && open) {
-          event.preventDefault()
-          setOpen(false)
-        }
+      function openOnArrow(event) {
+        if ((event.key !== 'ArrowDown' && event.key !== 'ArrowUp') || menuDisabled || open) return
+        event.preventDefault()
+        setOpen(true)
       }
-      function select(option) {
-        if (option.disabled) return
-        setOpen(false)
-        triggerRef.current?.focus()
-        option.onSelect()
-      }
-      const label = progress || tr('批量更新', 'Bulk update') + (total ? ' (' + total + ')' : '')
-      return h('span', { className:'pt-bulk', ref:rootRef },
-        h('button', { ref:triggerRef, type:'button', className:'pt-new pt-bulkbtn',
-          'aria-haspopup':'menu', 'aria-expanded':open, 'aria-controls': open ? menuId : undefined,
-          disabled, title: disabled ? undefined : tr('选择更新范围', 'Choose update scope'),
-          onClick() { if (!disabled) setOpen(value => !value) }, onKeyDown: onTriggerKeyDown },
-          label,
-          h('svg', { className:'pt-bulkchev', viewBox:'0 0 12 12', width:'12', height:'12', fill:'none', stroke:'currentColor',
+      const label = progress || (current ? current.label + (current.count ? ' (' + current.count + ')' : '') : tr('批量更新', 'Bulk update'))
+      return h('span', { className:'pt-bulk', ref:rootRef, role:'group', 'aria-label': tr('批量更新', 'Bulk update') },
+        h('button', { type:'button', className:'pt-new pt-bulkmain', disabled: mainDisabled,
+          'aria-label': current ? current.label + ' · ' + label : label,
+          title: mainDisabled ? (locked ? undefined : unavailable) : current?.label,
+          onClick() { start(current) }, onKeyDown: openOnArrow }, label),
+        h('button', { ref:toggleRef, type:'button', className:'pt-new pt-bulktoggle', disabled: menuDisabled,
+          'aria-haspopup':'menu', 'aria-expanded': open, 'aria-controls': open ? menuId : undefined,
+          'aria-label': tr('选择更新范围', 'Choose update scope'), title: tr('选择更新范围', 'Choose update scope'),
+          onClick() { if (!menuDisabled) setOpen(value => !value) }, onKeyDown: openOnArrow },
+          h('svg', { viewBox:'0 0 12 12', width:'12', height:'12', fill:'none', stroke:'currentColor',
             'stroke-width':'1.6', 'stroke-linecap':'round', 'stroke-linejoin':'round', 'aria-hidden':true },
             h('path', { d:'m3 4.5 3 3 3-3' }))),
         open ? h('div', { className:'pt-bulkmenu', id:menuId, role:'menu', 'aria-label': tr('批量更新范围', 'Bulk update scope'), onKeyDown:onMenuKeyDown },
           options.map((option, index) => h('button', { key:option.key, ref:element => { itemsRef.current[index] = element },
-            type:'button', role:'menuitem', className:'pt-bulkitem', disabled: option.disabled, tabIndex:-1,
+            type:'button', role:'menuitemradio', 'aria-checked': option.key === current?.key ? 'true' : 'false',
+            className:'pt-bulkitem', disabled: option.disabled, tabIndex:-1,
             title: option.disabled && !option.count ? tr('没有符合条件的可更新插件', 'No matching plugins have updates.') : undefined,
-            onClick() { select(option) } },
+            onClick() { choose(option) } },
             h('span', { className:'pt-bulkitemlabel' }, option.label),
-            h('span', { className:'pt-bulkitemcount' }, option.count)))) : null)
+            h('span', { className:'pt-bulkitemcount' }, option.count),
+            // Every row reserves the check column, so the counts stay in one right-aligned column.
+            h('span', { className:'pt-bulkitemslot', 'aria-hidden':true },
+              option.key === current?.key ? h('svg', { viewBox:'0 0 12 12', width:'12', height:'12',
+                fill:'none', stroke:'currentColor', 'stroke-width':'1.8', 'stroke-linecap':'round', 'stroke-linejoin':'round' },
+                h('path', { d:'m2.5 6.2 2.4 2.4L9.5 3.8' })) : null)))) : null)
+    }
+    // The Git-source note lives behind an info mark beside the heading: it opens on hover or focus
+    // and on click for touch, so the note no longer takes a row away from the toolbar.
+    function GitSourceHint({ packages, repos, tr }) {
+      const [open, setOpen] = useState(false)
+      const rootRef = useRef(null)
+      const panelId = 'pt-git-source-hint'
+      useEffect(() => {
+        if (!open) return
+        const onPointerDown = event => {
+          if (event.target instanceof Node && !rootRef.current?.contains(event.target)) setOpen(false)
+        }
+        const onKeyDown = event => { if (event.key === 'Escape') setOpen(false) }
+        document.addEventListener('pointerdown', onPointerDown)
+        document.addEventListener('keydown', onKeyDown)
+        return () => {
+          document.removeEventListener('pointerdown', onPointerDown)
+          document.removeEventListener('keydown', onKeyDown)
+        }
+      }, [open])
+      return h('span', { className:'pt-info', ref:rootRef,
+        onPointerEnter() { setOpen(true) },
+        onPointerLeave() { setOpen(false) },
+        onFocus() { setOpen(true) },
+        onBlur(event) { if (!(event.relatedTarget instanceof Node) || !rootRef.current?.contains(event.relatedTarget)) setOpen(false) } },
+        h('button', { type:'button', className:'pt-infomark', 'aria-expanded': open, 'aria-controls': open ? panelId : undefined,
+          'aria-label': tr('Git 来源插件说明', 'About Git-installed plugins'),
+          onClick() { setOpen(value => !value) } },
+          h('svg', { viewBox:'0 0 16 16', width:'14', height:'14', fill:'none', stroke:'currentColor',
+            'stroke-width':'1.4', 'stroke-linecap':'round', 'aria-hidden':true },
+            h('circle', { cx:'8', cy:'8', r:'6.2' }),
+            h('path', { d:'M8 7.2v3.6' }),
+            h('path', { d:'M8 4.9h.01' }))),
+        open ? h('div', { className:'pt-infopanel', id:panelId, role:'note' },
+          h('p', { className:'pt-infotext' },
+            tr('以下 Git 来源插件不支持批量更新，请在仓库查看最新版本后手动更新：',
+              'These Git-installed plugins can\'t be bulk-updated. Check their repositories for the latest version, then update manually:')),
+          h('span', { className:'pt-gitlist' }, packages.map(p => {
+            const repo = repos[p.name]
+            return repo
+              ? h('a', { key:p.name, className:'pt-gitchip pt-gitlink', href:repo, target:'_blank', rel:'noopener noreferrer',
+                title: tr('在 GitHub 查看最新版本后手动更新', 'Check GitHub for the latest version, then update manually') + ' · ' + p.name },
+                h('svg', { viewBox:'0 0 16 16', width:'11', height:'11', fill:'currentColor', 'aria-hidden':true },
+                  h('path', { d: GITHUB_PATH })),
+                h('span', null, p.title))
+              : h('span', { key:p.name, className:'pt-gitchip', title:p.name }, h('span', null, p.title))
+          }))) : null)
     }
     function makePage(ctx, view, tr) {
       return function TabsPage({ openPackage }) {
@@ -633,25 +694,15 @@ window.__ModuleLoader__.load({
                 tabButton(DISABLED_TAB, disabledTab, countIn(DISABLED_TAB)),
                 lib.groups.map(g => tabButton(g.id, g.name, countIn(g.id)))) : null,
               h('div', { className:'pt-sectionbar' },
-                h('div', null,
-                  h('h3', { className:'pt-heading' }, term ? tr('搜索结果','Search results') + ' · ' + visible.length
-                    : showingUpdates ? updTab : activeName + ' · ' + visible.length),
-                  showingUpdates && gitPackages.length ? h('p', { className:'pt-githint' },
-                    h('span', null, tr('以下 Git 来源插件不支持批量更新，请在仓库查看最新版本后手动更新：', 'These Git-installed plugins can\'t be bulk-updated. Check their repositories for the latest version, then update manually:')),
-                    h('span', { className:'pt-gitlist' }, gitPackages.map(p => {
-                      const repo = repos[p.name]
-                      return repo
-                        ? h('a', { key:p.name, className:'pt-gitchip pt-gitlink', href:repo, target:'_blank', rel:'noopener noreferrer',
-                          title: tr('在 GitHub 查看最新版本后手动更新', 'Check GitHub for the latest version, then update manually') + ' · ' + p.name },
-                          h('svg', { viewBox:'0 0 16 16', width:'11', height:'11', fill:'currentColor', 'aria-hidden':true },
-                            h('path', { d: GITHUB_PATH })),
-                          h('span', null, p.title))
-                        : h('span', { key:p.name, className:'pt-gitchip', title:p.name }, h('span', null, p.title))
-                    }))) : null),
+                h('div', { className:'pt-titlewrap' },
+                  h('div', { className:'pt-titlerow' },
+                    h('h3', { className:'pt-heading' }, term ? tr('搜索结果','Search results') + ' · ' + visible.length
+                      : showingUpdates ? updTab : activeName + ' · ' + visible.length),
+                    showingUpdates && gitPackages.length ? h(GitSourceHint, { packages: gitPackages, repos, tr }) : null)),
                 showingUpdates ? h('div', { className:'pt-updateactions' },
                   h('button', { type:'button', className:'pt-action', onClick: recheck, disabled: updatesLocked },
                     scanning ? tr('检查中 ', 'Checking ') + scanning.current + '/' + scanning.total : tr('检查更新', 'Check updates')),
-                  h(BulkUpdateMenu, { tr, total: updatablePackages.length, disabled: updatesLocked || !updatablePackages.length, progress: batchProgress,
+                  h(BulkUpdateMenu, { tr, locked: updatesLocked, progress: batchProgress,
                     options: [
                       { key:'all', label: tr('全量更新', 'Update all'), count: updatablePackages.length,
                         disabled: updatesLocked || !updatablePackages.length, onSelect: () => { void runUpdates(updatablePackages, true) } },
